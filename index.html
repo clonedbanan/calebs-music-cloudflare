@@ -2478,6 +2478,26 @@
       return String(value || "").trim();
     }
 
+    function splitCombinedTitleArtist(value) {
+      const cleaned = String(value || "").trim();
+      if (!cleaned) return { title: "", artist: "" };
+
+      // Some Spotify metadata surfaces return a compact "Title - Artist"
+      // string instead of exposing the artist separately. Split that format
+      // only when the right-hand side looks like an artist rather than a
+      // common mix/version/remaster suffix.
+      const match = cleaned.match(/^(.*?)\s+[\u2013\u2014-]\s+(.+?)$/);
+      if (!match) return { title: cleaned, artist: "" };
+
+      const title = match[1].trim();
+      const artist = match[2].trim();
+      const likelyVersionSuffix = /^(?:remaster(?:ed)?(?:\s+\d{2,4})?|radio edit|edit|mix|remix|live|acoustic|instrumental|demo|version|mono|stereo|bonus track)(?:\b|\s|\()/i;
+      if (!title || !artist || likelyVersionSuffix.test(artist)) {
+        return { title: cleaned, artist: "" };
+      }
+      return { title, artist };
+    }
+
     function parseSpotifyTitle(value) {
       const cleaned = String(value || "")
         .replace(/\s*\|\s*Spotify\s*$/i, "")
@@ -2495,7 +2515,7 @@
         const match = cleaned.match(pattern);
         if (match) return { title: match[1].trim(), artist: match[2].trim() };
       }
-      return { title: cleaned, artist: "" };
+      return splitCombinedTitleArtist(cleaned);
     }
 
     async function fetchJsonWithTimeout(url, timeoutMs = 12000) {
@@ -2840,12 +2860,31 @@
         if (spotifyPageResult.status === "fulfilled") {
           const pageMetadata = spotifyPageResult.value;
           if (pageMetadata.title) {
-            song.title = pageMetadata.title;
+            const parsedPageTitle = parseSpotifyTitle(pageMetadata.title);
+            song.title = parsedPageTitle.title || pageMetadata.title;
             imported.push("Spotify title");
+            if (parsedPageTitle.artist && !pageMetadata.artist) {
+              song.artist = parsedPageTitle.artist;
+              imported.push("Spotify artist");
+            }
           }
           if (pageMetadata.artist) {
-            song.artist = pageMetadata.artist;
+            song.artist = normalizeArtistValue(pageMetadata.artist);
             imported.push("Spotify artist");
+          }
+        }
+
+        // Normalize again before any cross-service lookup. Some Spotify
+        // surfaces expose only a combined "Title - Artist" string. Keeping
+        // that combined value here causes the resolver to search for the
+        // wrong title and then report the artist as missing.
+        {
+          const repairedBeforeResolver = parseSpotifyTitle(song.title);
+          const artistIsMissing = !song.artist || /^(artist name|unknown artist|artist unavailable|enter artist manually)$/i.test(String(song.artist).trim());
+          if (repairedBeforeResolver.title) song.title = repairedBeforeResolver.title;
+          if (artistIsMissing && repairedBeforeResolver.artist) {
+            song.artist = repairedBeforeResolver.artist;
+            imported.push("artist");
           }
         }
 
@@ -2887,6 +2926,17 @@
           }
         } catch (resolverError) {
           console.warn("Enhanced service-link lookup failed; keeping the links returned by the regular importer.", resolverError);
+        }
+
+        // Last-resort repair for metadata sources that return a combined
+        // "Song - Artist" title but omit a dedicated artist field.
+        if (!song.artist || /^(artist name|unknown artist|artist unavailable|enter artist manually)$/i.test(song.artist.trim())) {
+          const repaired = parseSpotifyTitle(song.title);
+          if (repaired.artist) {
+            song.title = repaired.title;
+            song.artist = repaired.artist;
+            imported.push("artist");
+          }
         }
 
         if (!song.artist || /^(artist name|unknown artist|artist unavailable)$/i.test(song.artist.trim())) {
